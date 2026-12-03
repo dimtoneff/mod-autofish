@@ -1,15 +1,23 @@
-#include "ScriptMgr.h"
-#include "Player.h"
-#include "GameObject.h"
-#include "ObjectAccessor.h"
+#include "CharacterPackets.h"
 #include "Config.h"
-#include "LootMgr.h"
+#include "GameObject.h"
 #include "Item.h"
-#include <sstream>
-#include <vector>
+#include "Log.h"
+#include "LootMgr.h"
+#include "ObjectAccessor.h"
+#include "Opcodes.h"
+#include "Player.h"
+#include "ScriptMgr.h"
+#include "SharedDefines.h"
+#include "WorldPacket.h"
+#include "WorldSession.h"
+
+#include <algorithm>
 #include <list>
+#include <sstream>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace
 {
@@ -23,6 +31,8 @@ namespace
     uint32 sAutoLootDelayMs = 120;
     uint32 sRequiredItemId = 0;
     uint32 sRequiredEquipId = 0;
+    constexpr uint32 AFK_GUARD_GRACE_MS = 60000;
+    bool sPreventAfk = true;
     std::vector<uint32> sBobberEntries;
 
     struct GuidHash
@@ -31,6 +41,13 @@ namespace
     };
 
     std::unordered_map<ObjectGuid, uint32, GuidHash> sRecastTimers;
+
+    struct AfkGuard
+    {
+        uint32 graceMs = 0;
+        bool clientAfk = false;
+    };
+    std::unordered_map<ObjectGuid, AfkGuard, GuidHash> sAfkGuards;
 
     struct PendingLoot
     {
@@ -182,29 +199,107 @@ namespace
         }
     }
 
-    void TryAutoFish(Player *plr)
+    GameObject* FindOwnBobber(Player* plr)
     {
-        if (!plr || !plr->IsInWorld() || !RequirementMet(plr))
-            return;
-
-        std::list<GameObject *> nearList;
-        for (auto entry : sBobberEntries)
+        std::list<GameObject*> nearList;
+        for (uint32 entry : sBobberEntries)
             plr->GetGameObjectListWithEntryInGrid(nearList, entry, sScanRange);
 
-        for (GameObject *go : nearList)
+        GameObject* fallback = nullptr;
+        for (GameObject* go : nearList)
         {
-            if (!go || go->GetOwnerGUID() != plr->GetGUID())
+            if (!go || go->GetGoType() != GAMEOBJECT_TYPE_FISHINGNODE || go->GetOwnerGUID() != plr->GetGUID())
                 continue;
 
-            if (go->getLootState() == GO_READY && go->GetGoType() == GAMEOBJECT_TYPE_FISHINGNODE)
-            {
-                go->Use(plr);
-                if (sServerAutoLoot)
-                    ScheduleAutoLoot(plr);
-                ScheduleRecast(plr);
-                return;
-            }
+            if (go->getLootState() == GO_READY)
+                return go;
+
+            if (!fallback)
+                fallback = go;
         }
+
+        return fallback;
+    }
+
+    void RefreshAfkGuard(Player* plr)
+    {
+        if (!sPreventAfk)
+            return;
+
+        AfkGuard& guard = sAfkGuards[plr->GetGUID()];
+        guard.graceMs = std::max<uint32>(AFK_GUARD_GRACE_MS, sTickMs * 4);
+        if (plr->isAFK())
+        {
+            guard.clientAfk = true;
+            plr->ToggleAFK();
+        }
+    }
+
+    bool SwallowAfkToggle(Player* plr, WorldPacket const& packet)
+    {
+        auto itr = sAfkGuards.find(plr->GetGUID());
+        if (itr == sAfkGuards.end())
+            return false;
+
+        if (packet.size() < 8 || packet.read<uint32>(0) != CHAT_MSG_AFK)
+            return false;
+
+        uint32 const lang = packet.read<uint32>(4);
+
+        std::string msg;
+        if (packet.size() > 8)
+        {
+            WorldPacket copy(packet);
+            copy.rpos(8);
+            msg = copy.ReadCString(lang != LANG_ADDON);
+        }
+
+        AfkGuard& guard = itr->second;
+        if (!msg.empty())
+            guard.clientAfk = true;                 // "/afk <text>": client stays away, no toggle
+        else
+            guard.clientAfk = plr->isAFK() ? false : !guard.clientAfk;
+
+        return true;
+    }
+
+    bool IsAfkLogoutRequest(Player* plr)
+    {
+        auto itr = sAfkGuards.find(plr->GetGUID());
+        if (itr == sAfkGuards.end())
+            return false;
+
+        AfkGuard const& guard = itr->second;
+        return guard.clientAfk || plr->isAFK();
+    }
+
+    void TickAfkGuards(uint32 diff)
+    {
+        for (auto itr = sAfkGuards.begin(); itr != sAfkGuards.end();)
+        {
+            AfkGuard& guard = itr->second;
+            if (guard.graceMs > diff)
+                guard.graceMs -= diff;
+            else
+                guard.graceMs = 0;
+
+            if (!guard.graceMs)
+            {
+                itr = sAfkGuards.erase(itr);
+                continue;
+            }
+
+            ++itr;
+        }
+    }
+
+    void CatchFish(Player* plr, GameObject* bobber)
+    {
+        bobber->Use(plr);
+        if (sServerAutoLoot)
+            ScheduleAutoLoot(plr);
+
+        ScheduleRecast(plr);
     }
 }
 
@@ -216,6 +311,7 @@ public:
     void OnAfterConfigLoad(bool) override
     {
         sEnabled = sConfigMgr->GetOption<bool>("AutoFish.Enabled", true);
+        sPreventAfk = sConfigMgr->GetOption<bool>("AutoFish.PreventAFK", true);
         sServerAutoLoot = sConfigMgr->GetOption<bool>("AutoFish.ServerAutoLoot", true);
         sAutoRecast = sConfigMgr->GetOption<bool>("AutoFish.AutoRecast", true);
         sTickMs = sConfigMgr->GetOption<uint32>("AutoFish.TickMs", 200u);
@@ -230,6 +326,8 @@ public:
 
     void OnUpdate(uint32 diff) override
     {
+        TickAfkGuards(diff);
+
         if (!sEnabled)
             return;
 
@@ -238,13 +336,23 @@ public:
         if (acc >= sTickMs)
         {
             acc = 0;
-            auto const &players = ObjectAccessor::GetPlayers();
-            for (auto const &kv : players)
+            auto const& players = ObjectAccessor::GetPlayers();
+            for (auto const& kv : players)
             {
-                Player *plr = kv.second;
+                Player* plr = kv.second;
                 if (!plr || !plr->IsInWorld() || plr->IsGameMaster())
                     continue;
-                TryAutoFish(plr);
+
+                if (!RequirementMet(plr))
+                    continue;
+
+                GameObject* bobber = FindOwnBobber(plr);
+                if (!bobber)
+                    continue;
+
+                RefreshAfkGuard(plr);
+                if (bobber->getLootState() == GO_READY)
+                    CatchFish(plr, bobber);
             }
         }
 
@@ -253,7 +361,58 @@ public:
     }
 };
 
+class AutoFish_ServerScript : public ServerScript
+{
+public:
+    AutoFish_ServerScript() : ServerScript("AutoFish_ServerScript", { SERVERHOOK_CAN_PACKET_RECEIVE }) {}
+
+    [[nodiscard]] bool CanPacketReceive(WorldSession* session, WorldPacket const& packet) override
+    {
+        if (!sPreventAfk || !session)
+            return true;
+
+        Player* plr = session->GetPlayer();
+        if (!plr || !plr->IsInWorld())
+            return true;
+
+        uint16 const opcode = packet.GetOpcode();
+        if (opcode == CMSG_MESSAGECHAT)
+        {
+            // Swallowing the chat packet keeps the client from setting the server-side AFK flag while autofishing.
+            return !SwallowAfkToggle(plr, packet);
+        }
+        else if (opcode == CMSG_LOGOUT_REQUEST)
+        {
+            if (!IsAfkLogoutRequest(plr))
+                return true;
+
+            session->SetLogoutStartTime(0);
+            WorldPackets::Character::LogoutResponse response;
+            response.LogoutResult = 2;
+            response.Instant = false;
+            session->SendPacket(response.Write());
+            LOG_DEBUG("module.autofish", "Refused idle logout for {} while autofishing", plr->GetName());
+            return false;
+        }
+
+        return true;
+    }
+};
+
+class AutoFish_PlayerScript : public PlayerScript
+{
+public:
+    AutoFish_PlayerScript() : PlayerScript("AutoFish_PlayerScript", { PLAYERHOOK_ON_LOGOUT }) {}
+
+    void OnPlayerLogout(Player* player) override
+    {
+        sAfkGuards.erase(player->GetGUID());
+    }
+};
+
 void AddSC_autofish_world()
 {
     new AutoFish_WorldScript();
+    new AutoFish_ServerScript();
+    new AutoFish_PlayerScript();
 }

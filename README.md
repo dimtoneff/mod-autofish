@@ -7,6 +7,7 @@ This module acts as a customizable, built in fishbot
  - Auto Catching Fish
  - Auto Looting Fish
  - Auto recasting the fishing line
+ - Prevents the AFK flag and the idle auto-logout while auto-fishing
  - Customizable timings to account for latency
  - **(Optional)** Require players to have an item equipped and/or in bags
 

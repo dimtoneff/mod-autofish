@@ -10,6 +10,20 @@
 AutoFish.Enabled = 1
 
 #
+#    AutoFish.PreventAFK
+#        Description: Keeps the character out of AFK while it owns a fishing bobber: the client's AFK
+#                     toggle is ignored, the AFK flag is forced off and the client's idle auto-logout
+#                     request is refused. Other AFK-driven handling, such as the battlefield AFK
+#                     teleport and the battleground AFK leave, also does not trigger for that character
+#                     while fishing. Protection is only active while AutoFish.Enabled is also enabled;
+#                     any existing protection state drains within its grace period.
+#                     Does not change the core AFK system.
+#        Default:     1 - Enabled
+#                     0 - Disabled
+#
+AutoFish.PreventAFK = 1
+
+#
 #    AutoFish.TickMs
 #        Description: Sets the delay, in milliseconds, between checking the bobber for a hooked fish
 #        Default:     200
